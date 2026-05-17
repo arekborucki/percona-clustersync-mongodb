@@ -116,6 +116,13 @@ type PCSM struct {
 	clone   Cloner           // Clone process
 	repl    Replicator       // Replication process
 
+	// startOptions stores the options provided to Start() so they can be
+	// persisted in checkpoints and restored on Recover(). Without this,
+	// recovery would discard user-supplied tuning (NumWorkers, EventQueueSize,
+	// BulkOpsSize, etc.) and reset to defaults — fatal for large-document
+	// workloads (e.g. chat-ui with ~150 KB docs).
+	startOptions *StartOptions
+
 	err error
 
 	lock sync.Mutex
@@ -142,6 +149,11 @@ type checkpoint struct {
 
 	State State  `bson:"state"`
 	Error string `bson:"error,omitempty"`
+
+	// StartOptions preserves user-supplied tuning across Recover().
+	// Added to fix upstream bug where Recover() created Repl/Clone with
+	// empty Options, discarding pcsm start --repl-* flags on every restart.
+	StartOptions *StartOptions `bson:"startOptions,omitempty"`
 }
 
 func (p *PCSM) Checkpoint(_ context.Context) ([]byte, error) {
@@ -165,6 +177,8 @@ func (p *PCSM) Checkpoint(_ context.Context) ([]byte, error) {
 		Repl:    p.repl.Checkpoint(),
 
 		State: p.state,
+
+		StartOptions: p.startOptions,
 	}
 
 	if p.err != nil {
@@ -195,9 +209,15 @@ func (p *PCSM) Recover(ctx context.Context, data []byte) error {
 
 	nsFilter := sel.MakeFilter(cp.NSInclude, cp.NSExclude)
 	cat := catalog.NewCatalog(p.target)
-	// Use empty options for recovery (clone tuning is less relevant when resuming from checkpoint)
-	cln := clone.NewClone(p.source, p.target, cat, nsFilter, &clone.Options{})
-	rpl := repl.NewRepl(p.source, p.target, cat, nsFilter, &repl.Options{})
+	// Restore original options from checkpoint. Falls back to empty Options
+	// for backward compatibility with checkpoints written by versions that
+	// did not persist StartOptions.
+	opts := cp.StartOptions
+	if opts == nil {
+		opts = &StartOptions{}
+	}
+	cln := clone.NewClone(p.source, p.target, cat, nsFilter, &opts.Clone)
+	rpl := repl.NewRepl(p.source, p.target, cat, nsFilter, &opts.Repl)
 
 	if cp.Catalog != nil {
 		err = cat.Recover(cp.Catalog)
@@ -226,6 +246,7 @@ func (p *PCSM) Recover(ctx context.Context, data []byte) error {
 	p.catalog = cat
 	p.clone = cln
 	p.repl = rpl
+	p.startOptions = opts
 	p.state = cp.State
 
 	if cp.Error != "" {
@@ -352,6 +373,7 @@ func (p *PCSM) Start(ctx context.Context, options *StartOptions) error {
 	p.nsExclude = options.ExcludeNamespaces
 	p.nsFilter = sel.MakeFilter(p.nsInclude, p.nsExclude)
 	p.pauseOnInitialSync = options.PauseOnInitialSync
+	p.startOptions = options
 	p.catalog = catalog.NewCatalog(p.target)
 	p.clone = clone.NewClone(p.source, p.target, p.catalog, p.nsFilter, &options.Clone)
 	p.repl = repl.NewRepl(p.source, p.target, p.catalog, p.nsFilter, &options.Repl)

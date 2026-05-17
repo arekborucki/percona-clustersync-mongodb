@@ -1,0 +1,5 @@
+FROM percona/percona-clustersync-mongodb:0.8.1
+USER root
+COPY pcsm-linux-amd64 /usr/bin/pcsm
+RUN chmod 755 /usr/bin/pcsm
+USER mongodb

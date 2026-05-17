@@ -567,3 +567,116 @@ func TestStatus(t *testing.T) {
 	// Note: TotalLagTimeSeconds calculation requires mdb.ClusterTime() with real MongoDB.
 	// This is tested via E2E tests.
 }
+
+// TestCheckpoint_PreservesStartOptions verifies that user-supplied StartOptions
+// (e.g. --repl-num-workers, --repl-event-queue-size) are persisted in the
+// checkpoint BSON. Before the fix, Recover() created Repl with empty Options
+// and these flags were silently discarded on every pod restart.
+func TestCheckpoint_PreservesStartOptions(t *testing.T) {
+	t.Parallel()
+
+	startOpts := &StartOptions{
+		Repl: repl.Options{
+			NumWorkers:            8,
+			EventQueueSize:        500,
+			WorkerQueueSize:       500,
+			BulkOpsSize:           1000,
+			ChangeStreamBatchSize: 500,
+		},
+	}
+
+	p := &PCSM{
+		state:          StatePaused,
+		onStateChanged: func(State) {},
+		startOptions:   startOpts,
+		catalog:        catalog.NewCatalog(nil),
+		clone:          &mockCloner{doneCh: make(chan struct{})},
+		repl:           &mockReplicator{doneCh: make(chan struct{})},
+	}
+
+	data, err := p.Checkpoint(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, data)
+
+	var cp checkpoint
+	err = bson.Unmarshal(data, &cp)
+	require.NoError(t, err)
+
+	require.NotNil(t, cp.StartOptions, "StartOptions must be persisted in checkpoint")
+	assert.Equal(t, 8, cp.StartOptions.Repl.NumWorkers)
+	assert.Equal(t, 500, cp.StartOptions.Repl.EventQueueSize)
+	assert.Equal(t, 500, cp.StartOptions.Repl.WorkerQueueSize)
+	assert.Equal(t, 1000, cp.StartOptions.Repl.BulkOpsSize)
+	assert.Equal(t, 500, cp.StartOptions.Repl.ChangeStreamBatchSize)
+}
+
+// TestRecover_RestoresStartOptions verifies that a checkpoint containing
+// StartOptions is correctly unmarshaled and stored back into PCSM.startOptions
+// during Recover(). This is the second half of the round-trip fix.
+func TestRecover_RestoresStartOptions(t *testing.T) {
+	t.Parallel()
+
+	originalOpts := &StartOptions{
+		Repl: repl.Options{
+			NumWorkers:            8,
+			EventQueueSize:        500,
+			WorkerQueueSize:       500,
+			BulkOpsSize:           1000,
+			ChangeStreamBatchSize: 500,
+		},
+	}
+
+	cp := checkpoint{
+		State:        StatePaused,
+		StartOptions: originalOpts,
+	}
+	data, err := bson.Marshal(cp)
+	require.NoError(t, err)
+
+	p := &PCSM{
+		state:          StateIdle,
+		onStateChanged: func(State) {},
+	}
+
+	err = p.Recover(context.Background(), data)
+	require.NoError(t, err)
+
+	require.NotNil(t, p.startOptions, "startOptions must be set after Recover")
+	assert.Equal(t, 8, p.startOptions.Repl.NumWorkers)
+	assert.Equal(t, 500, p.startOptions.Repl.EventQueueSize)
+	assert.Equal(t, 500, p.startOptions.Repl.WorkerQueueSize)
+	assert.Equal(t, 1000, p.startOptions.Repl.BulkOpsSize)
+	assert.Equal(t, 500, p.startOptions.Repl.ChangeStreamBatchSize)
+}
+
+// TestRecover_HandlesLegacyCheckpoint verifies backward compatibility:
+// checkpoints written by upstream PCSM (without StartOptions field) must still
+// recover successfully. The fallback path uses empty StartOptions which
+// NewRepl/NewClone then populate with defaults via applyDefaults() — exactly
+// the same behavior as the original upstream code.
+func TestRecover_HandlesLegacyCheckpoint(t *testing.T) {
+	t.Parallel()
+
+	cp := checkpoint{
+		State: StatePaused,
+		// StartOptions intentionally nil — simulates checkpoint from upstream v0.8.1
+	}
+	data, err := bson.Marshal(cp)
+	require.NoError(t, err)
+
+	p := &PCSM{
+		state:          StateIdle,
+		onStateChanged: func(State) {},
+	}
+
+	err = p.Recover(context.Background(), data)
+	require.NoError(t, err)
+
+	// Recovery succeeded and assigned a (default-filled) StartOptions struct.
+	// We do not assert specific values here because NewRepl.applyDefaults()
+	// populates zero fields with runtime defaults (e.g. NumCPU for NumWorkers).
+	// The important guarantee is that recovery did not fail and PCSM is
+	// usable — same observable behavior as the original upstream code.
+	require.NotNil(t, p.startOptions, "startOptions must be set even for legacy checkpoint")
+	assert.Equal(t, State(StatePaused), p.state, "state must be restored")
+}
